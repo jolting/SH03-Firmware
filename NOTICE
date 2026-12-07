@@ -1,0 +1,52 @@
+NOTICE
+======
+
+Credits
+-------
+
+This project is licensed under the GNU General Public License, version 3
+(LICENSE). All of it is original work.
+
+Thanks to **speed007** for **sovol-sh03-dryer**
+(https://github.com/speed007/sovol-sh03-dryer), which supplied:
+
+- the screen board's connector names;
+- the touch controller and its I2C address;
+- teardown photos, wiring notes and the product manual, which this
+  project's documentation links to rather than copies.
+
+This project is not affiliated with, endorsed by, or supported by Comgrow,
+Sovol, or GigaDevice. Product names and brands belong to their owners and are
+used for identification only.
+
+Hardware facts learned from the original firmware
+-------------------------------------------------
+
+Some facts about the hardware were first found by analysing a backup of the
+original firmware taken from the author's own dryer, and then checked on the
+hardware with this project's firmware:
+
+- pin assignments;
+- the LCD segment layout;
+- the vent drive timing.
+
+This was done for interoperability. This project contains no code or data
+tables from the original firmware; the firmware here is written from
+scratch. docs/REVERSE-ENGINEERING.md describes how the information was
+obtained.
+
+No vendor firmware is distributed here
+--------------------------------------
+
+This repository contains no copy of the dryer's original firmware. Backups
+made with tools/backup_dryer.sh contain the manufacturer's code: they go to
+dumps/, which is git-ignored. Do not redistribute them.
+
+Risk
+----
+
+The SH03 is a mains-powered appliance that generates heat. Reflashing its
+firmware, running custom firmware on it, or powering it with the screen
+board disconnected can cause unintended heating. This project is provided
+as-is, without warranty of any kind; anything you do with it is at your own
+risk.

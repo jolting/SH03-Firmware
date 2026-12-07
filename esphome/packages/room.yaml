@@ -1,0 +1,39 @@
+# Optional: send a room temperature/humidity reading from Home Assistant to
+# the dryer once a minute. The dryer then opens the vents relative to the
+# room's water content instead of a level it learns itself. Without this
+# package nothing changes. Include it in sh03-dryer-xiao-c6.yaml:
+#
+#   packages:
+#     mode: !include packages/sh03fw.yaml
+#     room: !include
+#       file: packages/room.yaml
+#       vars:
+#         room_temp: sensor.workshop_temperature
+#         room_rh: sensor.workshop_humidity
+#
+# Copyright (C) 2026  Hunter Laux
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+sensor:
+  - platform: homeassistant
+    id: room_t
+    entity_id: ${room_temp}
+    internal: true
+  - platform: homeassistant
+    id: room_rh
+    entity_id: ${room_rh}
+    internal: true
+
+interval:
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            lambda: "return !isnan(id(room_t).state) && !isnan(id(room_rh).state);"
+          then:
+            - script.execute:
+                id: send_line
+                line: !lambda |-
+                  return "room " + to_string((int) (id(room_t).state * 100)) + " " +
+                         to_string((int) (id(room_rh).state * 100));

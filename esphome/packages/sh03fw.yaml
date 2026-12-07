@@ -1,0 +1,400 @@
+# Our-firmware mode: the dryer's GD32 runs this project's firmware and speaks
+# the line protocol in firmware/README.md on J3. The ESP parses its status
+# lines and sends commands; the drying itself runs on the GD32, so the dryer
+# keeps working without Wi-Fi. Included from sh03-dryer-xiao-c6.yaml.
+#
+# Per chamber (Ch1 / Ch2):
+#   select  "ChN Profile"        profile slot 1-10 for the next start
+#   button  "ChN Dry"            dry once with that profile
+#   button  "ChN Keep Dry"       keep-dry mode with that profile
+#   button  "ChN Stop"           stop (cools down first if it was heating)
+#   sensors temperature, humidity, heater temperature/power, target, time left
+#   text    state, fault, active profile
+# Profile editor: "Profile Edit Slot" loads a slot into the edit fields;
+# "Profile Save" writes it to the dryer (stored in its flash).
+#
+# Copyright (C) 2026  Hunter Laux
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+globals:
+  # Profile table as last reported by the dryer ("prof list").
+  - id: prof_name
+    type: std::array<std::string, 10>
+  - id: prof_temp
+    type: std::array<int, 10>
+  - id: prof_min
+    type: std::array<int, 10>
+  - id: prof_rh
+    type: std::array<int, 10>
+  - id: prof_valid
+    type: bool
+    initial_value: "false"
+  - id: last_line_ms
+    type: uint32_t
+    initial_value: "0"
+
+script:
+  # Send one command line to the dryer.
+  - id: send_line
+    mode: queued
+    max_runs: 20
+    parameters:
+      line: string
+    then:
+      - uart.write:
+          id: uart_j3
+          data: !lambda |-
+            std::vector<uint8_t> v(line.begin(), line.end());
+            v.push_back('\n');
+            return v;
+      - delay: 100ms
+  # Fill the editor fields from the cached profile table.
+  - id: load_edit_fields
+    then:
+      - lambda: |-
+          int i = (int) id(prof_edit_slot).state - 1;
+          if (i < 0 || i > 9 || !id(prof_valid)) return;
+          auto name = id(prof_name)[i];
+          auto t = id(prof_edit_name).make_call(); t.set_value(name); t.perform();
+          auto c = id(prof_edit_temp).make_call(); c.set_value(id(prof_temp)[i]); c.perform();
+          auto h = id(prof_edit_hours).make_call(); h.set_value(id(prof_min)[i] / 60.0f); h.perform();
+          auto r = id(prof_edit_rh).make_call(); r.set_value(id(prof_rh)[i]); r.perform();
+  - id: publish_profiles
+    then:
+      - lambda: |-
+          if (!id(prof_valid)) return;
+          std::string s;
+          for (int i = 0; i < 10; i++) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "%s%d %s %d°C %.1fh %d%%", i ? " | " : "", i + 1,
+                     id(prof_name)[i].c_str(), id(prof_temp)[i], id(prof_min)[i] / 60.0f, id(prof_rh)[i]);
+            s += buf;
+          }
+          id(profiles_text).publish_state(s);
+          for (int ch = 1; ch <= 2; ch++) {
+            auto *sel = ch == 1 ? id(ch1_profile) : id(ch2_profile);
+            auto idx = sel->active_index();
+            int i = idx.has_value() ? (int) *idx : 0;
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%s: %d °C, %.1f h, keep-dry %d %%", id(prof_name)[i].c_str(),
+                     id(prof_temp)[i], id(prof_min)[i] / 60.0f, id(prof_rh)[i]);
+            (ch == 1 ? id(ch1_profile_info) : id(ch2_profile_info))->publish_state(buf);
+          }
+
+esphome:
+  on_boot:
+    priority: -100
+    then:
+      - delay: 3s
+      - script.execute: {id: send_line, line: "prof list"}
+
+interval:
+  # Refresh the profile table now and then (also catches edits made elsewhere).
+  - interval: 5min
+    then:
+      - script.execute: {id: send_line, line: "prof list"}
+
+api:
+  actions:
+    # chamber 1|2, profile 1-10
+    - action: sh03_dry
+      variables: {chamber: int, profile: int}
+      then:
+        - script.execute:
+            id: send_line
+            line: !lambda 'return "dry " + to_string(chamber) + " " + to_string(profile - 1);'
+    # rh 0 = use the profile's keep-dry humidity
+    - action: sh03_keepdry
+      variables: {chamber: int, profile: int, rh: int}
+      then:
+        - script.execute:
+            id: send_line
+            line: !lambda |-
+              std::string s = "keepdry " + to_string(chamber) + " " + to_string(profile - 1);
+              if (rh > 0) s += " " + to_string(rh);
+              return s;
+    # Optional room reading (any temperature/humidity sensor) used as the
+    # vent reference; the dryer drops it after 10 minutes without an update.
+    - action: sh03_room
+      variables: {temp: float, rh: float}
+      then:
+        - script.execute:
+            id: send_line
+            line: !lambda 'return "room " + to_string((int) (temp * 100)) + " " + to_string((int) (rh * 100));'
+    # chamber 0 = both
+    - action: sh03_stop
+      variables: {chamber: int}
+      then:
+        - script.execute:
+            id: send_line
+            line: !lambda 'return chamber ? "stop " + to_string(chamber) : std::string("stop");'
+    # slot 1-10, name 1-4 characters, 35-80 °C, minutes, keep-dry 5-60 %RH; saved to flash
+    - action: sh03_profile_set
+      variables: {slot: int, name: string, temp: int, minutes: int, rh: int}
+      then:
+        - script.execute:
+            id: send_line
+            line: !lambda |-
+              return "prof set " + to_string(slot - 1) + " " + name + " " + to_string(temp) + " " +
+                     to_string(minutes) + " " + to_string(rh);
+        - script.execute: {id: send_line, line: "prof save"}
+        - script.execute: {id: send_line, line: "prof list"}
+
+uart:
+  id: uart_j3
+  tx_pin: GPIO16     # XIAO D6 -> J3 RX
+  rx_pin: GPIO17     # XIAO D7 <- J3 TX
+  baud_rate: 115200
+  rx_buffer_size: 1024
+  debug:
+    direction: RX
+    dummy_receiver: true
+    after:
+      delimiter: "\n"
+      bytes: 512
+    sequence:
+      - lambda: |-
+          std::string line(bytes.begin(), bytes.end());
+          while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+          if (line.empty()) return;
+          id(last_line_ms) = millis();
+          // value of "key=" (up to the next space), "" if absent
+          auto val = [&](const char *key) -> std::string {
+            std::string k = std::string(" ") + key + "=";
+            size_t p = line.find(k);
+            if (p == std::string::npos) return "";
+            p += k.size();
+            size_t e = line.find(' ', p);
+            return line.substr(p, e == std::string::npos ? std::string::npos : e - p);
+          };
+          auto num = [&](const char *key) -> float {
+            std::string v = val(key);
+            if (v.empty() || v == "nan") return NAN;
+            return strtof(v.c_str(), nullptr);
+          };
+
+          if (line.rfind("tel ", 0) == 0) {
+            id(ch1_temp).publish_state(num("c1t"));
+            id(ch1_rh).publish_state(num("c1rh"));
+            id(ch2_temp).publish_state(num("c2t"));
+            id(ch2_rh).publish_state(num("c2rh"));
+            id(ch1_heater_temp).publish_state(num("th1c"));
+            id(ch2_heater_temp).publish_state(num("th2c"));
+            return;
+          }
+          if (line.rfind("chs ", 0) == 0) {
+            int ch = atoi(val("ch").c_str());
+            if (ch != 1 && ch != 2) return;
+            std::string st = val("st");
+            const char *name = st == "IDLE" ? "Idle" : st == "HEAT" ? "Heating up" : st == "DRY" ? "Drying" :
+                               st == "COOL" ? "Cooling down" : st == "KDWAIT" ? "Keep-dry (waiting)" :
+                               st == "FAULT" ? "Fault" : st.c_str();
+            bool active = st == "HEAT" || st == "DRY";
+            bool kd = val("kd") == "1";
+            std::string state = std::string(name) + (kd && st != "KDWAIT" ? " (keep-dry)" : "");
+            size_t fp = line.find(" fault=");
+            std::string fault = fp == std::string::npos ? "-" : line.substr(fp + 7);
+            std::string vents = val("vents");
+            bool vents_open = !vents.empty() && vents[0] == 'o';
+            float left = num("left");
+            float ah = num("ah"), ref = num("ref");
+            if (ch == 1) {
+              id(ch1_ah).publish_state(ah);
+              id(ch1_ah_ref).publish_state(ref);
+              id(ch1_state).publish_state(state);
+              id(ch1_fault).publish_state(fault == "-" ? "none" : fault);
+              id(ch1_active_profile).publish_state(st == "IDLE" ? "-" : val("name"));
+              id(ch1_target).publish_state(st == "IDLE" ? NAN : num("t"));
+              id(ch1_left).publish_state(active ? left / 60.0f : 0.0f);
+              id(ch1_power).publish_state(num("duty"));
+              id(ch1_running).publish_state(active);
+              id(ch1_vents).publish_state(vents_open);
+            } else {
+              id(ch2_ah).publish_state(ah);
+              id(ch2_ah_ref).publish_state(ref);
+              id(ch2_state).publish_state(state);
+              id(ch2_fault).publish_state(fault == "-" ? "none" : fault);
+              id(ch2_active_profile).publish_state(st == "IDLE" ? "-" : val("name"));
+              id(ch2_target).publish_state(st == "IDLE" ? NAN : num("t"));
+              id(ch2_left).publish_state(active ? left / 60.0f : 0.0f);
+              id(ch2_power).publish_state(num("duty"));
+              id(ch2_running).publish_state(active);
+              id(ch2_vents).publish_state(vents_open);
+            }
+            return;
+          }
+          if (line.rfind("prof ", 0) == 0) {
+            // prof <i> <name> <C> <min> <rh>
+            int i, t, m, r;
+            char nm[8];
+            if (sscanf(line.c_str(), "prof %d %7s %d %d %d", &i, nm, &t, &m, &r) == 5 && i >= 0 && i < 10) {
+              id(prof_name)[i] = nm;
+              id(prof_temp)[i] = t;
+              id(prof_min)[i] = m;
+              id(prof_rh)[i] = r;
+              if (i == 9) {
+                id(prof_valid) = true;
+                id(publish_profiles).execute();
+                id(load_edit_fields).execute();
+              }
+            }
+            return;
+          }
+          // Anything else (replies, keys, hello): show it in the log.
+          UARTDebug::log_string(direction, bytes);
+
+sensor:
+  - {platform: template, id: ch1_temp, name: "Ch1 Temperature", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never}
+  - {platform: template, id: ch1_rh, name: "Ch1 Humidity", unit_of_measurement: "%", device_class: humidity, state_class: measurement, accuracy_decimals: 1, update_interval: never}
+  - {platform: template, id: ch1_heater_temp, name: "Ch1 Heater Temperature", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never}
+  - {platform: template, id: ch1_power, name: "Ch1 Heater Power", unit_of_measurement: "%", state_class: measurement, accuracy_decimals: 0, icon: "mdi:radiator", update_interval: never}
+  - {platform: template, id: ch1_target, name: "Ch1 Target Temperature", unit_of_measurement: "°C", device_class: temperature, accuracy_decimals: 0, update_interval: never}
+  - {platform: template, id: ch1_left, name: "Ch1 Time Remaining", unit_of_measurement: "min", device_class: duration, accuracy_decimals: 0, update_interval: never}
+  - {platform: template, id: ch1_ah, name: "Ch1 Absolute Humidity", unit_of_measurement: "g/m³", state_class: measurement, accuracy_decimals: 2, icon: "mdi:water", update_interval: never}
+  - {platform: template, id: ch1_ah_ref, name: "Ch1 Vent Reference", unit_of_measurement: "g/m³", accuracy_decimals: 2, icon: "mdi:water-outline", entity_category: diagnostic, update_interval: never}
+  - {platform: template, id: ch2_temp, name: "Ch2 Temperature", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never}
+  - {platform: template, id: ch2_rh, name: "Ch2 Humidity", unit_of_measurement: "%", device_class: humidity, state_class: measurement, accuracy_decimals: 1, update_interval: never}
+  - {platform: template, id: ch2_heater_temp, name: "Ch2 Heater Temperature", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never}
+  - {platform: template, id: ch2_power, name: "Ch2 Heater Power", unit_of_measurement: "%", state_class: measurement, accuracy_decimals: 0, icon: "mdi:radiator", update_interval: never}
+  - {platform: template, id: ch2_target, name: "Ch2 Target Temperature", unit_of_measurement: "°C", device_class: temperature, accuracy_decimals: 0, update_interval: never}
+  - {platform: template, id: ch2_ah, name: "Ch2 Absolute Humidity", unit_of_measurement: "g/m³", state_class: measurement, accuracy_decimals: 2, icon: "mdi:water", update_interval: never}
+  - {platform: template, id: ch2_ah_ref, name: "Ch2 Vent Reference", unit_of_measurement: "g/m³", accuracy_decimals: 2, icon: "mdi:water-outline", entity_category: diagnostic, update_interval: never}
+  - {platform: template, id: ch2_left, name: "Ch2 Time Remaining", unit_of_measurement: "min", device_class: duration, accuracy_decimals: 0, update_interval: never}
+
+text_sensor:
+  - {platform: template, id: ch1_state, name: "Ch1 State", icon: "mdi:state-machine", update_interval: never}
+  - {platform: template, id: ch1_fault, name: "Ch1 Fault", icon: "mdi:alert", update_interval: never}
+  - {platform: template, id: ch1_active_profile, name: "Ch1 Active Profile", icon: "mdi:printer-3d-nozzle", update_interval: never}
+  - {platform: template, id: ch1_profile_info, name: "Ch1 Selected Profile", icon: "mdi:information", update_interval: never}
+  - {platform: template, id: ch2_state, name: "Ch2 State", icon: "mdi:state-machine", update_interval: never}
+  - {platform: template, id: ch2_fault, name: "Ch2 Fault", icon: "mdi:alert", update_interval: never}
+  - {platform: template, id: ch2_active_profile, name: "Ch2 Active Profile", icon: "mdi:printer-3d-nozzle", update_interval: never}
+  - {platform: template, id: ch2_profile_info, name: "Ch2 Selected Profile", icon: "mdi:information", update_interval: never}
+  - {platform: template, id: profiles_text, name: "Profiles", icon: "mdi:format-list-bulleted", entity_category: diagnostic, update_interval: never}
+
+binary_sensor:
+  - {platform: template, id: ch1_running, name: "Ch1 Running", device_class: running}
+  - {platform: template, id: ch1_vents, name: "Ch1 Vents Open", device_class: opening}
+  - {platform: template, id: ch2_running, name: "Ch2 Running", device_class: running}
+  - {platform: template, id: ch2_vents, name: "Ch2 Vents Open", device_class: opening}
+  - platform: template
+    name: "Dryer Link"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: "return id(last_line_ms) != 0 && millis() - id(last_line_ms) < 5000;"
+
+select:
+  - platform: template
+    id: ch1_profile
+    name: "Ch1 Profile"
+    icon: "mdi:printer-3d-nozzle"
+    options: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+    initial_option: "1"
+    optimistic: true
+    restore_value: true
+    set_action:
+      - delay: 10ms
+      - script.execute: publish_profiles
+  - platform: template
+    id: ch2_profile
+    name: "Ch2 Profile"
+    icon: "mdi:printer-3d-nozzle"
+    options: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+    initial_option: "1"
+    optimistic: true
+    restore_value: true
+    set_action:
+      - delay: 10ms
+      - script.execute: publish_profiles
+
+number:
+  - platform: template
+    id: prof_edit_slot
+    name: "Profile Edit Slot"
+    icon: "mdi:numeric"
+    entity_category: config
+    min_value: 1
+    max_value: 10
+    step: 1
+    initial_value: 1
+    optimistic: true
+    on_value:
+      - script.execute: load_edit_fields
+  - {platform: template, id: prof_edit_temp, name: "Profile Edit Temperature", entity_category: config, unit_of_measurement: "°C", min_value: 35, max_value: 80, step: 1, initial_value: 50, optimistic: true}
+  - {platform: template, id: prof_edit_hours, name: "Profile Edit Hours", entity_category: config, unit_of_measurement: "h", min_value: 0.5, max_value: 48, step: 0.5, initial_value: 6, optimistic: true}
+  - {platform: template, id: prof_edit_rh, name: "Profile Edit Keep-dry Humidity", entity_category: config, unit_of_measurement: "%", min_value: 5, max_value: 60, step: 1, initial_value: 15, optimistic: true}
+
+text:
+  - platform: template
+    id: prof_edit_name
+    name: "Profile Edit Name"
+    entity_category: config
+    mode: text
+    min_length: 1
+    max_length: 4
+    optimistic: true
+    initial_value: "PLA"
+
+button:
+  - platform: template
+    name: "Ch1 Dry"
+    icon: "mdi:play"
+    on_press:
+      - script.execute:
+          id: send_line
+          line: !lambda 'return "dry 1 " + to_string(id(ch1_profile).active_index().value_or(0));'
+  - platform: template
+    name: "Ch1 Keep Dry"
+    icon: "mdi:water-off"
+    on_press:
+      - script.execute:
+          id: send_line
+          line: !lambda 'return "keepdry 1 " + to_string(id(ch1_profile).active_index().value_or(0));'
+  - platform: template
+    name: "Ch1 Stop"
+    icon: "mdi:stop"
+    on_press:
+      - script.execute: {id: send_line, line: "stop 1"}
+  - platform: template
+    name: "Ch2 Dry"
+    icon: "mdi:play"
+    on_press:
+      - script.execute:
+          id: send_line
+          line: !lambda 'return "dry 2 " + to_string(id(ch2_profile).active_index().value_or(0));'
+  - platform: template
+    name: "Ch2 Keep Dry"
+    icon: "mdi:water-off"
+    on_press:
+      - script.execute:
+          id: send_line
+          line: !lambda 'return "keepdry 2 " + to_string(id(ch2_profile).active_index().value_or(0));'
+  - platform: template
+    name: "Ch2 Stop"
+    icon: "mdi:stop"
+    on_press:
+      - script.execute: {id: send_line, line: "stop 2"}
+  - platform: template
+    name: "Profile Save"
+    icon: "mdi:content-save"
+    entity_category: config
+    on_press:
+      - script.execute:
+          id: send_line
+          line: !lambda |-
+            char buf[64];
+            snprintf(buf, sizeof(buf), "prof set %d %s %d %d %d", (int) id(prof_edit_slot).state - 1,
+                     id(prof_edit_name).state.c_str(), (int) id(prof_edit_temp).state,
+                     (int) (id(prof_edit_hours).state * 60.0f + 0.5f), (int) id(prof_edit_rh).state);
+            return std::string(buf);
+      - script.execute: {id: send_line, line: "prof save"}
+      - script.execute: {id: send_line, line: "prof list"}
+  - platform: template
+    name: "Profile Reset to Defaults"
+    icon: "mdi:backup-restore"
+    entity_category: config
+    on_press:
+      - script.execute: {id: send_line, line: "prof defaults"}
+      - script.execute: {id: send_line, line: "prof save"}
+      - script.execute: {id: send_line, line: "prof list"}
